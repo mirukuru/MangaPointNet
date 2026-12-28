@@ -1,0 +1,15 @@
+services:
+  manga-pointnet:
+    build: .
+    container_name: manga-pointnet
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - DEFAULT_MODE=high-recall
+      - ORT_THREADS=4
+      - MAX_CONCURRENCY=2
+      - MAX_IMAGE_MB=30
+      # 可选：启用接口鉴权（请求头传 X-API-Key 或 Authorization: Bearer <key>）
+      # - API_KEY=your-secret-key
+    mem_limit: 2g
+    restart: unless-stopped

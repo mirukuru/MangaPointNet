@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv_*/
+venv/
+dataset/
+cache/
+dist/
+models/*.onnx
+models/*.pt
+models/*.pth
+.env
+.DS_Store
+*.log
