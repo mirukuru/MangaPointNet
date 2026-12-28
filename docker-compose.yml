@@ -11,5 +11,7 @@ services:
       - MAX_IMAGE_MB=30
       # 可选：启用接口鉴权（请求头传 X-API-Key 或 Authorization: Bearer <key>）
       # - API_KEY=your-secret-key
-    mem_limit: 2g
+    volumes:
+      - ./hf-cache:/root/.cache/huggingface
+    mem_limit: 3g
     restart: unless-stopped

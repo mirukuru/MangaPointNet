@@ -1,6 +1,6 @@
 # MangaPointNet
 
-一个专门给漫画翻译 / 嵌字打标用的轻量小模型：**直接预测每段文字右上角第一个字正上方的落点**，同时区分框内 / 框外，并自动按日漫从右到左的阅读顺序排好序。
+一个专门给漫画翻译 / 嵌字打标用的轻量工具：**直接预测每段文字右上角第一个字正上方的落点**，同时区分框内 / 框外，并自动按日漫从右到左的阅读顺序排好序。
 
 ## 我为什么做了这东西
 
@@ -10,49 +10,47 @@
 - **阶梯状旁白框**经常只标一个点，或者落到空白角上；
 - **框外手写字 / 紧挨气泡的大字**要么被忽略，要么把旁边气泡的标点吞掉。
 
-后来想了想，与其费劲教检测器“先画对矩形框”，不如干脆换个思路：**直接学译者鼠标点下去的那个位置**。于是就有了这个基于 CenterNet 思路的端到端关键点小模型。
+后来想了想，与其费劲教检测器“先画对矩形框”，不如直接学译者鼠标点下去的那个位置。到了 **v0.2.0** 又接上了文本检测掩码和 `manga-ocr` 文字识别做二次确认——**基本做到“真有字才落点”**，之前老把空白画框、白色衣袖之类的背景误标一堆点的问题基本治好了。
 
 ## 它能干什么
 
 - **直接出落点坐标**：输出归一化坐标 `(x, y)`，贴在每段文字右上角第一个字正上方；
+- **OCR 二次核验（v0.2.0 新增）**：结合 `comictextdetector` 文本掩码与 `manga-ocr` 日文识别过滤非文字误检，顺带捞回部分大标题 / 艺术字；
 - **框内 / 框外二分类**：`position_type = 1`（框内气泡/旁白框），`position_type = 2`（框外文字）；
 - **自带阅读顺序**：内置递归 XY-Cut 排序（先分栏从上到下，再从右到左）；
-- **CPU 也能轻松跑**：导出成单个 ONNX 文件，普通云服务器 CPU 推理大约 **0.5 秒/页**，不需要装 PyTorch，也不需要显卡；
-- **开箱即用**：附带独立 CLI、FastAPI HTTP 服务和 Docker 配置，可以直接接到翻译工作台后端。
+- **CPU 就能跑**：导出成 ONNX，配独立 CLI、FastAPI HTTP 服务和 Docker，可直接接到翻译工作台后端。
 
-## 模型结构（简图）
+## 模型结构（三阶段混合流水线）
 
 ```text
 漫画原图 (任意分辨率)
-  │  等比缩放 + 左上角对齐 Letterbox (严禁水平翻转，避免破坏日漫右上语义)
-  ▼
-[3, 1024, 768]
-  │  Backbone: ConvNeXt-Tiny (提取 4 个尺度特征)
-  ▼
-FPN 多尺度融合 ──► P0 [128, 256, 192] (stride 4)
-  ├── 热力图头 (Heatmap Head) ──► [2, 256, 192]  (框内 / 框外两张概率图)
-  └── 偏移头   (Offset Head)  ──► [2, 256, 192]  (网格内子像素 dx, dy)
-  │  3×3 NMS + 通道感知近邻抑制 + XY-Cut 排序
-  ▼
-有序打标点列表 [{ order, x, y, position_type, score }, ...]
+  │
+  ├── ① MangaPointNet (ConvNeXt-Tiny + FPN + Heatmap/Offset 双头)
+  │      └─► 直接预测“右上角第一个字上方”的候选落点与框内/框外概率
+  │
+  ├── ② comictextdetector.pt.onnx (文本分割掩码 + 文字块检测)
+  │      └─► 过滤空白/衣袖/背景误检 + 补全部分大标题/艺术字候选
+  │
+  └── ③ manga-ocr 日文识别校验 + 同气泡去重 + XY-Cut 阅读顺序排序
+         └─► 有真字才落点，输出 [{ order, x, y, position_type, score }, ...]
 ```
 
 ## 快速上手
 
 ### 1. 下载模型权重
 
-因为 ONNX 文件（约 109 MB）超过了 GitHub 单文件 100 MB 限制，权重放在本仓库的 **Releases** 页。
-请从 `v0.1.0` Release 下载以下两个文件放到 `models/` 目录：
+请从本仓库 **Releases** 页（`v0.2.0`）下载以下三个文件放到 `models/` 目录：
 
 - `models/manga_point_net.onnx`
 - `models/manga_point_net_meta.json`
+- `models/comictextdetector.pt.onnx`
 
-### 2. 方式 A：命令行直接跑（最简单）
+（`manga-ocr` 会在首次运行时自动缓存权重；Docker Compose 已挂载 `./hf-cache` 持久化缓存。）
 
-只需要装 `onnxruntime`、`numpy`、`pillow` 三个包就能用：
+### 2. 方式 A：命令行直接跑
 
 ```bash
-pip install onnxruntime numpy pillow
+pip install -r requirements.txt
 python cli.py ./sample.png --mode high-recall
 python cli.py ./pages/ --mode balanced --out labels.json
 ```
@@ -71,6 +69,7 @@ curl http://127.0.0.1:8000/health
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+pip install --extra-index-url https://download.pytorch.org/whl/cpu torch
 pip install -r requirements.txt
 uvicorn server:app --host 127.0.0.1 --port 8000
 ```
@@ -85,11 +84,11 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
 ```
 
 常用查询参数：
-- `mode`: `high-recall`（默认，宁可偶尔多标一个方便删，尽量不漏）或 `balanced`（更克制）
+- `mode`: `high-recall`（默认，尽量不漏）或 `balanced`（更克制）
 - `thresh`: 手动覆盖框内通道阈值（`0.01~0.99`）
 - `thresh_out`: 手动覆盖框外通道阈值（默认与 `thresh` 相同）
 - `same_suppress`: 同通道去重半径（默认 `2.5`）
-- `inter_suppress`: 跨通道去重半径（默认 `2.0`，让框外字和紧挨的气泡都能保留）
+- `inter_suppress`: 跨通道去重半径（默认 `2.0`）
 
 批量预测可用 `POST /predict/batch`（字段名 `files`，单次最多 50 张）。
 
@@ -105,7 +104,7 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
   "mode": "high-recall",
   "thresh": 0.18,
   "thresh_out": 0.18,
-  "elapsed_ms": 520.4,
+  "elapsed_ms": 1820.4,
   "image": "0001.png",
   "markers": [
     {
@@ -158,7 +157,7 @@ for (const mk of markers) {
 {"image": "page_001.jpg", "project_id": "book_01", "sample_weight": 1.0, "points": [{"x": 0.82, "y": 0.14, "position_type": 1}]}
 ```
 
-- `sample_weight` 可选：如果你有一批特别高质量的校对稿，可以填 `2.0` 或 `3.0` 提高采样权重。
+- `sample_weight` 可选：如果有质量更高的校对稿，可以填 `2.0` 或 `3.0` 提高采样权重。
 - 训练命令：
 
 ```bash
@@ -168,16 +167,12 @@ python train.py --epochs 25 --sigma 1.8 --lr 3e-4 --out-weight 1.5
 
 训练完会自动挑选验证集综合最优轮次（兼顾框内与框外表现）并导出 `models/manga_point_net.onnx` 和 `models/manga_point_net_meta.json`。
 
-## 当前版本（v0.1.0）与后续计划
+## 版本记录
 
-这是**第一版开源预览**，权重还是基于小规模样本训练出来的，常规气泡和大部分对话基本都能点得挺准，但遇到特别少见的排版（比如大面积斜排手写框外字、极密的阶梯旁白框）偶尔还是会有漏标或误标，所以默认开了 `high-recall` 高敏模式，配合人工扫一眼删多余的点，体验最好。
+- **v0.2.0**：扩充数据重训主模型，新增 `comictextdetector` 文本掩码 + `manga-ocr` 日文识别校验，准确率大幅提升，基本告别背景误标。
+- **v0.1.0**：初版开源预览（纯关键点模型 + XY-Cut 排序 + FastAPI/Docker）。
 
-后面已经在持续补更多高质量样本准备训下一版了，也会顺手考虑：
-- 用更大数据量重训并发布新权重；
-- 尝试更轻量的主干网络和 INT8 量化版，进一步压低服务器内存和耗时；
-- 整理更完整的纠错回流微调脚本。
-
-如果这个小工具正好也帮你省了点鼠标点击次数，欢迎点个 Star，遇到离谱的漏标/误标也欢迎提 Issue（记得贴图时注意版权和隐私）。
+如果这个小工具正好也帮你省了点鼠标点击次数，欢迎点个 Star，遇到离谱的漏标/误标也欢迎提 Issue（贴图时注意版权和隐私哦）。
 
 ## License
 
