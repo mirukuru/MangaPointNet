@@ -176,4 +176,6 @@ python train.py --epochs 25 --sigma 1.8 --lr 3e-4 --out-weight 1.5
 
 ## License
 
-[MIT](./LICENSE)
+本项目自有代码与模型权重采用 [MITNC-1.1 (MIT + No Capture License)](./LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`，源码可用非 OSI 开源协议）：对普通开发者和用户基本等同 MIT，仅排除满足条款中不对称 AI 限制/门控条件的实体及其采集与训练管线。
+
+第三方组件与模型（如 `comictextdetector`、`manga-ocr` 等）仍遵循其各自原有的开源协议。
