@@ -1,5 +1,5 @@
-MIT + No Capture License (MITNC-1.1)
-SPDX-License-Identifier: LicenseRef-MITNC-1.1
+MIT + No Capture License (MITNC-1.1) with Additional Named Exclusion
+SPDX-License-Identifier: LicenseRef-MITNC-1.1-Custom
 Source-Available License (Not OSI Open Source)
 
 Copyright (c) 2026 miruku
@@ -117,3 +117,20 @@ NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE
 OR OTHER DEALINGS IN THE WORK.
+
+---
+ADDITIONAL NAMED EXCLUSION (ADDENDUM)
+
+In addition to the Excluded Parties defined in Section 2(a) above, the
+copyright holder expressly withholds and denies any license, permission,
+or right under this license to "白杨汉化组" (Baiyang Scanlation Group),
+including its members, representatives, and affiliated projects acting on
+its behalf. Any use, copying, modification, deployment, or distribution
+of the Work (including its source code and model weights) by or for such
+excluded party is unauthorized and void.
+
+附加排除条款：
+除上述第 2(a) 条定义的排除方外，版权持有人明确不向“白杨汉化组”及其代表、
+成员（就该组事务而言）或关联项目授予本协议项下的任何许可或权利。上述排除
+方对本作品（含源代码与模型权重）的任何使用、复制、修改、部署或分发均未经
+授权。
