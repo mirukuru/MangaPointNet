@@ -10,17 +10,17 @@
 - **阶梯状旁白框**经常只标一个点，或者落到空白角上；
 - **框外手写字 / 紧挨气泡的大字**要么被忽略，要么把旁边气泡的标点吞掉。
 
-后来想了想，与其费劲教检测器“先画对矩形框”，不如直接学译者鼠标点下去的那个位置。到了 **v0.2.0** 又接上了文本检测掩码和 `manga-ocr` 文字识别做二次确认——**基本做到“真有字才落点”**，之前老把空白画框、白色衣袖之类的背景误标一堆点的问题基本治好了。
+后来想了想，与其费劲教检测器“先画对矩形框”，不如直接学译者鼠标点下去的那个位置。到了 **v0.2.0** 接上了文本检测掩码和 OCR 做二次确认——基本治好了把空白画框、白色衣袖误标成点的问题；到了 **v0.3.0** 又把 OCR 换成了纯 ONNX 的 **Hayai-OCR v2.7（INT8）**，**彻底甩掉了 PyTorch 和 Transformers**，全栈 CPU 离线就能跑。
 
 ## 它能干什么
 
 - **直接出落点坐标**：输出归一化坐标 `(x, y)`，贴在每段文字右上角第一个字正上方；
-- **OCR 二次核验（v0.2.0 新增）**：结合 `comictextdetector` 文本掩码与 `manga-ocr` 日文识别过滤非文字误检，顺带捞回部分大标题 / 艺术字；
+- **纯 ONNX 三锁核验（v0.3.0 升级）**：`MangaPointNet` + `comictextdetector` 文本掩码 + `Hayai-OCR v2.7` INT8 实字校验，零 PyTorch、启动无需联网拉权重，返回 JSON 还顺带输出 `ocr_text`；
 - **框内 / 框外二分类**：`position_type = 1`（框内气泡/旁白框），`position_type = 2`（框外文字）；
 - **自带阅读顺序**：内置递归 XY-Cut 排序（先分栏从上到下，再从右到左）；
-- **CPU 就能跑**：导出成 ONNX，配独立 CLI、FastAPI HTTP 服务和 Docker，可直接接到翻译工作台后端。
+- **轻量好部署**：100% 运行在 ONNX Runtime（CPU），配独立 CLI、FastAPI HTTP 服务和 Docker（2GB 内存限制就能稳跑）。
 
-## 模型结构（三阶段混合流水线）
+## 模型结构（三阶段纯 ONNX 流水线）
 
 ```text
 漫画原图 (任意分辨率)
@@ -28,24 +28,30 @@
   ├── ① MangaPointNet (ConvNeXt-Tiny + FPN + Heatmap/Offset 双头)
   │      └─► 直接预测“右上角第一个字上方”的候选落点与框内/框外概率
   │
-  ├── ② comictextdetector.pt.onnx (文本分割掩码 + 文字块检测)
+  ├── ② comictextdetector.pt.onnx (可选 · 文本分割掩码 + 文字块检测)
   │      └─► 过滤空白/衣袖/背景误检 + 补全部分大标题/艺术字候选
   │
-  └── ③ manga-ocr 日文识别校验 + 同气泡去重 + XY-Cut 阅读顺序排序
-         └─► 有真字才落点，输出 [{ order, x, y, position_type, score }, ...]
+  └── ③ Hayai-OCR v2.7 INT8 ONNX (可选 · 实字校验) + 同气泡去重 + XY-Cut 排序
+         └─► 有真字才落点，输出 [{ order, x, y, position_type, score, ocr_text }, ...]
 ```
 
 ## 快速上手
 
-### 1. 下载模型权重
+### 1. 准备模型权重
 
-请从本仓库 **Releases** 页（`v0.2.0`）下载以下三个文件放到 `models/` 目录：
-
-- `models/manga_point_net.onnx`
-- `models/manga_point_net_meta.json`
-- `models/comictextdetector.pt.onnx`
-
-（`manga-ocr` 会在首次运行时自动缓存权重；Docker Compose 已挂载 `./hf-cache` 持久化缓存。）
+1. **本项目自有权重**（从本仓库 **Releases `v0.3.0`** 下载，放到 `models/`）：
+   - `models/manga_point_net.onnx`
+   - `models/manga_point_net_meta.json`
+2. **第三方可选权重**（本仓库不镜像，请直接从官方源下载；详见 [`models/README.md`](./models/README.md)）：
+   - **Hayai-OCR INT8 ONNX**：前往 [`perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx) 下载 6 个文件放到 `models/hayai_ocr/`：
+     ```bash
+     mkdir -p models/hayai_ocr
+     BASE="https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx/resolve/main"
+     for f in hayai_prefill_int8.onnx hayai_decode_int8.onnx hayai_onnx_config.json tokenizer.json tokenizer_config.json pos_embedding.npy; do
+       curl -L --fail -o "models/hayai_ocr/$f" "$BASE/$f"
+     done
+     ```
+   - **comic-text-detector ONNX**：前往 [`dmMaze/comic-text-detector`](https://github.com/dmMaze/comic-text-detector) 获取 `comictextdetector.pt.onnx` 放到 `models/`。
 
 ### 2. 方式 A：命令行直接跑
 
@@ -69,12 +75,17 @@ curl http://127.0.0.1:8000/health
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install --extra-index-url https://download.pytorch.org/whl/cpu torch
 pip install -r requirements.txt
 uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
+（已经不需要再装 `torch` 了！）
+
 ## HTTP 接口说明
+
+### 健康检查 `GET /health`
+
+会返回当前加载的模型名、是否启用 `hybrid` / `ocr`、以及 `ocr_backend`（如 `hayai-ocr-v2.7-supernova-cjk-int8`）。
 
 ### 单页预测 `POST /predict`
 
@@ -87,7 +98,7 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
 - `mode`: `high-recall`（默认，尽量不漏）或 `balanced`（更克制）
 - `thresh`: 手动覆盖框内通道阈值（`0.01~0.99`）
 - `thresh_out`: 手动覆盖框外通道阈值（默认与 `thresh` 相同）
-- `same_suppress`: 同通道去重半径（默认 `2.5`）
+- `same_suppress`: 同通道去重半径（混合模式下默认 `3.0`）
 - `inter_suppress`: 跨通道去重半径（默认 `2.0`）
 
 批量预测可用 `POST /predict/batch`（字段名 `files`，单次最多 50 张）。
@@ -102,9 +113,12 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
   "in_bubble": 13,
   "out_bubble": 2,
   "mode": "high-recall",
-  "thresh": 0.18,
-  "thresh_out": 0.18,
-  "elapsed_ms": 1820.4,
+  "thresh": 0.2,
+  "thresh_out": 0.2,
+  "hybrid": true,
+  "ocr": true,
+  "ocr_backend": "hayai-ocr-v2.7-supernova-cjk-int8",
+  "elapsed_ms": 480.2,
   "image": "0001.png",
   "markers": [
     {
@@ -113,7 +127,8 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
       "y": 0.068014,
       "position_type": 1,
       "content": "",
-      "score": 0.4828
+      "score": 0.4828,
+      "ocr_text": "あっはい"
     }
   ]
 }
@@ -169,13 +184,21 @@ python train.py --epochs 25 --sigma 1.8 --lr 3e-4 --out-weight 1.5
 
 ## 版本记录
 
-- **v0.2.0**：扩充数据重训主模型，新增 `comictextdetector` 文本掩码 + `manga-ocr` 日文识别校验，准确率大幅提升，基本告别背景误标。
+- **v0.3.0**：OCR 切换到纯 ONNX 的 `hayai-ocr-v2.7-supernova-cjk`（INT8），移除 PyTorch / Transformers 依赖，离线可跑、Docker 内存限制降至 2GB，输出新增 `ocr_text` 字段；补全第三方开源组件致谢与协议说明。
+- **v0.2.0**：扩充数据重训主模型，新增文本掩码 + OCR 校验，准确率大幅提升，基本告别背景误标。
 - **v0.1.0**：初版开源预览（纯关键点模型 + XY-Cut 排序 + FastAPI/Docker）。
 
 如果这个小工具正好也帮你省了点鼠标点击次数，欢迎点个 Star，遇到离谱的漏标/误标也欢迎提 Issue（贴图时注意版权和隐私哦）。
+
+## 致谢与第三方组件
+
+- **Hayai-OCR**：OCR 推理契约与 INT8 ONNX 模型来自 [`NopeNopeGuy/hayai-ocr`](https://github.com/NopeNopeGuy/hayai-ocr) / [`perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx)（Apache-2.0）。
+- **comic-text-detector**：可选的文本分割掩码与文字块检测模型来自 [`dmMaze/comic-text-detector`](https://github.com/dmMaze/comic-text-detector)（GPL-3.0）。
+
+完整的第三方协议边界说明见 [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)。
 
 ## License
 
 本项目自有代码与模型权重采用 [MITNC-1.1 (MIT + No Capture License)](./LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1-Custom`，源码可用非 OSI 开源协议；含附加排除条款，详见 `LICENSE`）：对普通开发者和用户基本等同 MIT，仅排除满足条款中不对称 AI 限制/门控条件的实体及其采集与训练管线。
 
-第三方组件与模型（如 `comictextdetector`、`manga-ocr` 等）仍遵循其各自原有的开源协议。
+第三方组件与模型权重（`Hayai-OCR`、`comic-text-detector` 等）仍遵循其各自原有的开源协议，详见 [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)。

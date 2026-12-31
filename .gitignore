@@ -10,6 +10,7 @@ dist/
 models/*.onnx
 models/*.pt
 models/*.pth
+models/hayai_ocr/
 .env
 .DS_Store
 *.log

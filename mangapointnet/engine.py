@@ -1,11 +1,11 @@
 """Self-contained hybrid ONNX inference engine for MangaPointNet.
 
-Combines three stages (CTD + manga-ocr enabled automatically when available):
+Combines three stages (CTD + Hayai-OCR enabled automatically when available):
 1) MangaPointNet v3 heatmap + subpixel offset (exact top-right first-char anchor)
 2) comictextdetector.pt.onnx text segmentation mask + text block detector
    - Eliminates non-text false positives (white sleeves, paper blobs, backgrounds)
    - Catches rare large titles / artistic text missed by keypoint model
-3) manga-ocr Japanese manga OCR ("有文字才标") + same-bubble horizontal dedup
+3) hayai-ocr-v2.7-supernova-cjk INT8 ONNX (text verification, zero PyTorch) + same-bubble dedup
 """
 import io
 import json
@@ -165,13 +165,15 @@ def _identify_ctd_outputs(sess: ort.InferenceSession) -> Tuple[str, str]:
 
 
 class MangaPointNetEngine:
-    """Thread-safe hybrid inference wrapper: PointNet v3 + CTD + manga-ocr."""
+    """Thread-safe hybrid inference wrapper: PointNet v3 + CTD + Hayai-OCR."""
 
     def __init__(
         self,
         model_path: Union[str, Path],
         meta_path: Optional[Union[str, Path]] = None,
         ctd_model_path: Optional[Union[str, Path]] = None,
+        ocr_model_dir: Optional[Union[str, Path]] = None,
+        ocr_variant: str = "int8",
         use_ctd: bool = True,
         use_ocr: bool = True,
         intra_threads: int = 0,
@@ -215,17 +217,22 @@ class MangaPointNetEngine:
                 self.ctd_input_name = self.ctd_session.get_inputs()[0].name
                 self.ctd_blk_name, self.ctd_seg_name = _identify_ctd_outputs(self.ctd_session)
 
-        # Optional Japanese manga-ocr engine (reads vertical & horizontal manga text natively)
+        # Optional pure-ONNX hayai-ocr-v2.7-supernova-cjk engine (zero PyTorch)
         self.ocr = None
+        self.ocr_backend = None
         self.use_ocr = False
         if use_ocr:
-            try:
-                from manga_ocr import MangaOcr
-                self.ocr = MangaOcr()
+            cand_dir = Path(ocr_model_dir) if ocr_model_dir else (self.model_path.parent / "hayai_ocr")
+            if cand_dir.is_dir():
+                from .hayai_ocr_onnx import HayaiOnnxOcr
+                self.ocr = HayaiOnnxOcr(
+                    model_dir=cand_dir,
+                    variant=ocr_variant,
+                    intra_threads=intra_threads,
+                    providers=prov,
+                )
+                self.ocr_backend = self.ocr.backend_name
                 self.use_ocr = True
-            except Exception:
-                self.ocr = None
-                self.use_ocr = False
 
     def resolve_params(
         self,
@@ -286,7 +293,7 @@ class MangaPointNetEngine:
         if blk.ndim == 2 and blk.shape[1] >= 7 and blk.shape[0] > 0:
             obj_conf = blk[:, 4]
             scores = obj_conf * np.maximum(blk[:, 5], blk[:, 6])
-            # Keep candidates down to 0.15 so artistic big titles can be rescued by the manga-ocr real-text gate
+            # Keep candidates down to 0.15 so artistic big titles can be rescued by the Hayai-OCR real-text gate
             mask = (obj_conf >= 0.15) & (scores >= 0.15)
             sel = blk[mask]
             sel_scores = scores[mask]
@@ -464,7 +471,7 @@ class MangaPointNetEngine:
                 "ctd_idx": -1,
             })
 
-        # Hybrid CTD + manga-ocr stages
+        # Hybrid CTD + Hayai-OCR stages
         stats = {"pn_raw": len(pts), "dropped_mask": 0, "dropped_ocr": 0, "merged_line": 0, "added_ctd": 0}
         if self.ctd_session is not None:
             rgb_arr = np.asarray(rgb, dtype=np.uint8)
@@ -478,7 +485,7 @@ class MangaPointNetEngine:
                     ocr_cache[bi] = self._ocr_has_real_text(rgb_arr, (b["x1"], b["y1"], b["x2"], b["y2"]))
                 return ocr_cache[bi]
 
-            # Stage B & C: Text-Mask Gate (runs BEFORE manga-ocr to avoid blank hallucinations) + manga-ocr gate
+            # Stage B & C: Text-Mask Gate (runs BEFORE Hayai-OCR to avoid blank hallucinations) + Hayai-OCR gate
             verified = []
             for p in pts:
                 px, py = p["x"], p["y"]
@@ -627,6 +634,7 @@ class MangaPointNetEngine:
             "thresh_out": round(t_out, 4),
             "hybrid": self.ctd_session is not None,
             "ocr": self.use_ocr,
+            "ocr_backend": self.ocr_backend,
             "stats": stats,
             "elapsed_ms": elapsed_ms,
             "markers": markers,
