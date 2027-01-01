@@ -35,6 +35,44 @@
          └─► 有真字才落点，输出 [{ order, x, y, position_type, score, ocr_text }, ...]
 ```
 
+## 让 AI Agent 帮你一键部署
+
+不太熟悉命令行 / Docker 也没关系，把下面这段提示词直接复制给你的 AI 编码 Agent（如 Claude Code、Cursor、Antigravity、Codex 等），它会自动帮你拉代码、下权重、起服务并做自检；如果只想要独立服务、不需要接工作台后端，删掉第 5 步即可。
+
+```text
+请帮我部署开源项目 MangaPointNet（https://github.com/mirukuru/MangaPointNet），并按以下步骤完成验收：
+
+1. 拉取仓库
+   - 在合适目录执行 `git clone https://github.com/mirukuru/MangaPointNet.git`（若目录已存在则 `git pull` 拉取最新代码），并进入该目录。
+
+2. 下载全部模型权重（并校验每个文件存在且非空）
+   - 本项目自有权重：从 `https://github.com/mirukuru/MangaPointNet/releases/latest` 下载以下 2 个文件放到 `models/`：
+     * `manga_point_net.onnx`
+     * `manga_point_net_meta.json`
+   - Hayai-OCR INT8 ONNX 权重（Apache-2.0）：从 `https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx/resolve/main/` 下载以下 6 个文件放到 `models/hayai_ocr/`：
+     * `hayai_prefill_int8.onnx`
+     * `hayai_decode_int8.onnx`
+     * `hayai_onnx_config.json`
+     * `tokenizer.json`
+     * `tokenizer_config.json`
+     * `pos_embedding.npy`
+   - comic-text-detector ONNX 权重（GPL-3.0）：前往 `https://github.com/dmMaze/comic-text-detector/releases` 下载 `comictextdetector.pt.onnx` 放到 `models/comictextdetector.pt.onnx`（若网络受限或找不到资产链接，提示我手动提供文件，或明确告知缺少它时会降级运行）。
+
+3. 自动选择部署方式并启动服务
+   - 优先检查是否安装了 Docker 与 Docker Compose；若有，使用 `docker compose up -d --build` 启动（默认仅监听 `127.0.0.1:8000`，内存上限 2GB）。
+   - 若没有 Docker，则创建 Python 3.10+ 虚拟环境 `.venv`，执行 `pip install -r requirements.txt`（无需安装 PyTorch），再用 `uvicorn server:app --host 127.0.0.1 --port 8000` 启动。
+   - 顺便问我是否需要启用 `API_KEY` 鉴权，以及是否需要配置成后台守护服务。
+
+4. 验收自检
+   - 请求 `http://127.0.0.1:8000/health`，确认返回 `"status": "ok"`、`"hybrid": true`、`"ocr": true`、`"ocr_backend": "hayai-ocr-v2.7-supernova-cjk-int8"`（若跳过可选权重则如实说明实际返回值）。
+   - 如果我本地有测试漫画图片，帮我调用一次 `POST http://127.0.0.1:8000/predict?mode=high-recall`，汇报 `kept`、`elapsed_ms` 以及前几条 `markers`（含 `x`、`y`、`position_type`、`ocr_text`）。
+
+5. （可选）对接我的翻译工作台后端
+   - 服务跑通后，先向我确认翻译工作台后端代码路径、技术栈（如 MoeFlow 风格或自建后端）以及希望在什么时机触发自动打标。
+   - 读取对应接口代码后，帮我接入调用 `POST http://127.0.0.1:8000/predict?mode=high-recall`（若启用了 `API_KEY` 则附带 `X-API-Key` 请求头），并将返回的 `{ x, y, position_type, content: "" }` 写入工作台标点接口。
+   - 安全要求：未启用鉴权时不要把 8000 端口暴露到公网 `0.0.0.0`；修改我现有生产配置或重启线上服务前必须先向我确认。
+```
+
 ## 快速上手
 
 ### 1. 准备模型权重
