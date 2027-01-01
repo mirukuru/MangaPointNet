@@ -5,7 +5,7 @@ Combines three stages (CTD + Hayai-OCR enabled automatically when available):
 2) comictextdetector.pt.onnx text segmentation mask + text block detector
    - Eliminates non-text false positives (white sleeves, paper blobs, backgrounds)
    - Catches rare large titles / artistic text missed by keypoint model
-3) hayai-ocr-v2.7-supernova-cjk INT8 ONNX (text verification, zero PyTorch) + same-bubble dedup
+3) hayai-ocr-v2.7-supernova-cjk INT8 ONNX (text/SFX verification, zero PyTorch) + same-bubble dedup
 """
 import io
 import json
@@ -32,6 +32,138 @@ _REAL_CHAR_RE = re.compile(
     r"[\u3041-\u3096\u30A1-\u30FA\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF"
     r"a-zA-Z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]"
 )
+_KANJI_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
+_LATIN_DIGIT_RE = re.compile(r"[a-zA-Z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]")
+_KANA_LONG_RE = re.compile(r"[\u3041-\u3096\u30A1-\u30FAー]")
+_SINGLE_CHAR_NOISE = set("ロ口日目田回一二三亖十工土王干丨〇○●◎◇◆□■△▲▽▼0OoIl1|_-")
+
+# Meaningful vocalizations / interjections / colloquial stems (normalized to hiragana)
+# Checked BEFORE SFX dictionary so handwritten sighs, screams, and short speech are kept.
+_MEANINGFUL_VOCAL_STEMS = {
+    "はぁ", "はあ", "ふぅ", "ふう", "ひぃ", "ひい", "あぁ", "ああ", "うぅ", "うう",
+    "えぇ", "ええ", "おぉ", "おお", "んっ", "んぁ", "んぅ", "あん", "あっ", "えっ",
+    "おっ", "うっ", "いっ", "くっ", "ちっ", "はっ", "へっ", "ふっ", "ふふ", "へへ",
+    "はは", "あは", "うふ", "くす", "くふ", "きゃ", "ぎゃ", "うわ", "わぁ", "わあ",
+    "いた", "いたい", "よいしょ", "いや", "やだ", "だめ", "まって", "ごめん", "ありがとう",
+    "おはよう", "えっと", "えと", "はい", "うん", "うそ", "ばか", "あほ", "よわよわ",
+    "きもち", "ぎぼぢ", "すごい", "すげ", "かわ", "すき", "おい", "ねえ", "ねぇ",
+    "ちょっと", "むり", "くそ", "ほら", "よし", "よしよし", "もしもし", "ただいま",
+    "おかえり", "おやすみ", "さよなら", "ばいばい", "まじ", "やば", "へー", "ふーん",
+    "なるほど", "そう", "なに", "だれ", "どこ", "なんで", "どうして", "ほんと",
+    "たぶん", "もしかして", "よかった", "うれしい", "かなしい", "こわい", "さむい",
+    "あつい", "ねむい", "おなか", "きもい", "うざい", "ずるい", "ひどい", "かわいい",
+    "おいしい", "たのしい", "あぶない", "だいじょうぶ", "すみません", "ごめんなさい",
+    "おねがい", "おつかれ", "がんばれ", "やった", "しまった", "あれ", "これ", "それ",
+    "ここ", "そこ", "あそこ",
+}
+
+# Common Japanese manga SFX / onomatopoeia stems (normalized to hiragana, trailing っ/ー stripped)
+_SFX_STEMS = {
+    "かんこん", "かーんこーん", "がらら", "がら", "がく", "びく", "ぴく", "どき",
+    "どくん", "どきどき", "ごく", "ごくん", "ぞく", "ぞくぞく", "ぱた", "ぱたぱた",
+    "すー", "す", "ぎゅ", "じゅる", "じゅぽ", "ぬぷ", "ずぶ", "ずぼ", "ぐちゅ",
+    "くちゅ", "ずちゅ", "ぶちゅ", "ちゅ", "ちゅぱ", "ぺろ", "ぱん", "ぱぁん", "ばん",
+    "どん", "どーん", "ばーん", "ずどん", "どかん", "ぼん", "ぽん", "とん", "たん",
+    "だん", "かん", "きん", "こん", "きんこん", "ぴんぽん", "がちゃ", "かちゃ",
+    "ばたん", "ぱたん", "がたん", "どたん", "ごとん", "がた", "かた", "かち", "ぱち",
+    "ぷち", "ぶち", "ぷつ", "びり", "ばり", "ばき", "ぼき", "ごき", "みし", "ぎし",
+    "ざっ", "さっ", "ばっ", "しゅ", "しゅる", "ぷしゅ", "ぶしゅ", "びしゃ", "じゃば",
+    "ちゃぷ", "ぴちゃ", "ぺちゃ", "ぽた", "ぽろ", "たら", "じわ", "ぬる", "ぬめ",
+    "にゅる", "ねと", "べた", "とろ", "ぷる", "ぷるん", "ぷに", "ぷにゅ", "むにゅ",
+    "ふにゃ", "ぐにゃ", "くにゃ", "むぎゅ", "もみ", "すり", "なで", "ぶる", "ふる",
+    "ぶん", "くる", "ぐる", "くら", "ぐら", "ふら", "よろ", "ぴた", "ぴと", "ぺた",
+    "ぺこ", "こく", "こくん", "じろ", "ちら", "じー", "じっ", "にこ", "にや", "きら",
+    "ぴか", "ぎら", "ちか", "うる", "ざわ", "ひそ", "ごそ", "がさ", "さら", "さわ",
+    "しーん", "しん", "ぼそ", "こそ", "ごろ", "ごご", "どど", "ぎゅる", "じり",
+    "ちりりん", "りん", "きーん", "ごーん", "ぶーん", "ぴー", "ぷー", "ぶー", "ぽか",
+    "ぼふ", "どさ", "ばさ", "ずず", "ずる", "すた", "とことこ", "たたた", "ぴょん",
+    "こつ", "もぐ", "むしゃ", "がり", "ぽり", "さく", "かり", "ぱり", "くん", "すん",
+    "ふわ", "もく", "めら", "ぼわ", "じゅわ", "ぶく", "ごぼ", "ぼこ", "ばち", "ぴっ",
+    "びっ", "ぎっ", "きっ",
+}
+
+_SMALL_VOWEL_TO_NORMAL = str.maketrans({"ぁ": "あ", "ぃ": "い", "ぅ": "う", "ぇ": "え", "ぉ": "お"})
+
+
+def _kata_to_hira(s: str) -> str:
+    out = []
+    for ch in s:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _collapse_repeats(s: str) -> str:
+    if not s:
+        return s
+    out = [s[0]]
+    for ch in s[1:]:
+        if ch != out[-1]:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_abab(s: str) -> bool:
+    n = len(s)
+    return n >= 4 and n % 2 == 0 and s[: n // 2] == s[n // 2 :]
+
+
+def is_japanese_sfx(text: str) -> bool:
+    """Heuristic classifier for outside-bubble Japanese manga SFX/onomatopoeia.
+
+    Conservative by design: returns False on kanji, latin/digits, meaningful vocal
+    whitelist hits, or unknown hiragana phrases so real handwritten dialogue is kept.
+    """
+    if not text:
+        return False
+    if _KANJI_RE.search(text) or _LATIN_DIGIT_RE.search(text):
+        return False
+
+    kana_chars = _KANA_LONG_RE.findall(text)
+    if not kana_chars:
+        return False
+    raw_kana = "".join(kana_chars)
+    is_pure_katakana = all(("\u30A1" <= ch <= "\u30FA") or ch == "ー" for ch in kana_chars)
+
+    hira = _kata_to_hira(raw_kana)
+    if not hira:
+        return False
+    stem = hira.rstrip("っー")
+    if not stem:
+        return False
+    collapsed = _collapse_repeats(stem)
+    no_long = stem.replace("ー", "").translate(_SMALL_VOWEL_TO_NORMAL)
+
+    forms = (hira, stem, collapsed, no_long)
+
+    # 1) Whitelist check FIRST (preserve sighs, screams, short speech)
+    for f in forms:
+        if f in _MEANINGFUL_VOCAL_STEMS:
+            return False
+    for w in _MEANINGFUL_VOCAL_STEMS:
+        if len(w) >= 2 and (hira.startswith(w) or stem.startswith(w) or collapsed.startswith(w)):
+            return False
+
+    # 2) Explicit SFX dictionary check
+    for f in forms:
+        if f in _SFX_STEMS:
+            return True
+    if _is_abab(stem) and stem[: len(stem) // 2] in _SFX_STEMS:
+        return True
+    if _is_abab(no_long) and no_long[: len(no_long) // 2] in _SFX_STEMS:
+        return True
+
+    # 3) Pure katakana short SFX fallback (e.g. ガララ, ドドド, ジュルル, パァンッ)
+    if is_pure_katakana and 2 <= len(raw_kana) <= 8:
+        has_sfx_end = raw_kana.endswith(("ッ", "ー"))
+        has_repeat = any(raw_kana[i] == raw_kana[i - 1] for i in range(1, len(raw_kana)))
+        if has_sfx_end or has_repeat or _is_abab(stem):
+            return True
+
+    return False
 
 
 def max_pool_3x3(hm: np.ndarray) -> np.ndarray:
@@ -255,7 +387,7 @@ class MangaPointNetEngine:
             t_in = float(thresh)
 
         t_out = t_in if thresh_out is None else float(thresh_out)
-        default_same = 3.0 if self.ctd_session is not None else float(self.meta.get("same_suppress_px", 2.5))
+        default_same = 2.5 if self.ctd_session is not None else float(self.meta.get("same_suppress_px", 2.5))
         s_sup = default_same if same_suppress_px is None else float(same_suppress_px)
         i_sup = float(self.meta.get("inter_suppress_px", 2.0)) if inter_suppress_px is None else float(inter_suppress_px)
         return norm_mode, t_in, t_out, s_sup, i_sup
@@ -397,6 +529,38 @@ class MangaPointNetEngine:
             return 1
         return 1 if float(np.percentile(patch, 85)) >= 230.0 else 2
 
+    def _has_bubble_pinch_between(
+        self,
+        gray_arr: np.ndarray,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+    ) -> bool:
+        """Detect dark border / V-pinch separating two joined speech bubbles."""
+        dx = abs(x2 - x1)
+        if dx < 0.036:
+            return False
+        h, w = gray_arr.shape
+        xl, xr = (x1, x2) if x1 < x2 else (x2, x1)
+        yt = min(y1, y2)
+        ix1 = max(0, int(np.floor((xl + 0.22 * dx) * w)))
+        ix2 = min(w, int(np.ceil((xr - 0.22 * dx) * w)))
+        iy1 = max(0, int(np.floor((yt - 0.008) * h)))
+        iy2 = min(h, int(np.ceil((yt + 0.022) * h)))
+        if ix2 - ix1 < 3 or iy2 - iy1 < 3:
+            return False
+        col_mean = gray_arr[iy1:iy2, ix1:ix2].mean(axis=0)
+        run = 0
+        for v in col_mean:
+            if v < 150.0:
+                run += 1
+                if run >= 3:
+                    return True
+            else:
+                run = 0
+        return False
+
     def predict_image(
         self,
         img: Image.Image,
@@ -471,8 +635,15 @@ class MangaPointNetEngine:
                 "ctd_idx": -1,
             })
 
-        # Hybrid CTD + Hayai-OCR stages
-        stats = {"pn_raw": len(pts), "dropped_mask": 0, "dropped_ocr": 0, "merged_line": 0, "added_ctd": 0}
+        # Hybrid CTD + hayai-ocr stages
+        stats = {
+            "pn_raw": len(pts),
+            "dropped_mask": 0,
+            "dropped_ocr": 0,
+            "dropped_sfx": 0,
+            "merged_line": 0,
+            "added_ctd": 0,
+        }
         if self.ctd_session is not None:
             rgb_arr = np.asarray(rgb, dtype=np.uint8)
             gray_arr = np.asarray(rgb.convert("L"), dtype=np.uint8)
@@ -485,15 +656,19 @@ class MangaPointNetEngine:
                     ocr_cache[bi] = self._ocr_has_real_text(rgb_arr, (b["x1"], b["y1"], b["x2"], b["y2"]))
                 return ocr_cache[bi]
 
-            # Stage B & C: Text-Mask Gate (runs BEFORE Hayai-OCR to avoid blank hallucinations) + Hayai-OCR gate
+            # Stage B & C: Text-Mask Gate (runs BEFORE OCR to avoid blank hallucinations) + OCR/SFX gate
             verified = []
             for p in pts:
                 px, py = p["x"], p["y"]
                 bi = self._match_ctd_box(px, py, ctd_boxes)
                 p["ctd_idx"] = bi
                 p["ocr_text"] = ""
-                max_seg, _ = self._seg_stats(seg_map, px - 0.035, py - 0.015, px + 0.020, py + 0.065)
-                if max_seg < 0.22 and bi < 0:
+                max_seg, local_fill = self._seg_stats(seg_map, px - 0.035, py - 0.015, px + 0.020, py + 0.065)
+                if bi < 0:
+                    if max_seg < 0.45 or local_fill < 0.025:
+                        stats["dropped_mask"] += 1
+                        continue
+                elif max_seg < 0.22:
                     stats["dropped_mask"] += 1
                     continue
 
@@ -506,17 +681,31 @@ class MangaPointNetEngine:
                             (max(0.0, px - 0.07), max(0.0, py - 0.01), min(1.0, px + 0.03), min(1.0, py + 0.11)),
                         )
                     p["ocr_text"] = ocr_txt
-                    if not has_txt:
-                        ctd_s = ctd_boxes[bi]["score"] if bi >= 0 else 0.0
+                    real_chars = _REAL_CHAR_RE.findall(ocr_txt or "")
+                    real_n = len(real_chars)
+                    ctd_s = ctd_boxes[bi]["score"] if bi >= 0 else 0.0
+
+                    if bi < 0:
+                        # Stricter guard when CTD sees no text box (eliminates shoe/prop hallucinations like 'ロ'/'日')
+                        if real_n == 0 or (real_n == 1 and (p["score"] < 0.38 or real_chars[0] in _SINGLE_CHAR_NOISE)):
+                            stats["dropped_ocr"] += 1
+                            continue
+                    elif not has_txt:
                         if not (
-                            (p["score"] >= 0.34 and max_seg >= 0.55 and bi >= 0)
+                            (p["score"] >= 0.34 and max_seg >= 0.55)
                             or (p["score"] >= 0.28 and ctd_s >= 0.70 and max_seg >= 0.45)
                         ):
                             stats["dropped_ocr"] += 1
                             continue
+
+                    # Outside-bubble SFX filter (never drops high-confidence in-bubble dialogue)
+                    is_outside = (p["position_type"] == 2) or (bi < 0) or (ctd_s < 0.50)
+                    if is_outside and is_japanese_sfx(ocr_txt):
+                        stats["dropped_sfx"] += 1
+                        continue
                 verified.append(p)
 
-            # Stage D: Same-bubble horizontal dedup (merge 2-line splits within one bubble)
+            # Stage D: Same-bubble horizontal dedup (preserve joined double bubbles)
             verified.sort(key=lambda d: d["score"], reverse=True)
             deduped: List[dict] = []
             for p in verified:
@@ -528,7 +717,15 @@ class MangaPointNetEngine:
                         same_box = (p["ctd_idx"] >= 0 and p["ctd_idx"] == existing["ctd_idx"])
                         dy = abs(p["y"] - existing["y"])
                         dx = abs(p["x"] - existing["x"])
-                        is_dup = (same_box and dy < 0.022 and dx < 0.085) or (dy < 0.015 and dx < 0.035)
+                        if same_box:
+                            both_strong = min(p["score"], existing["score"]) >= 0.36
+                            max_dx = 0.045 if both_strong else 0.058
+                            max_dy = 0.020 if both_strong else 0.022
+                            is_dup = (dy < max_dy and dx < max_dx)
+                        else:
+                            is_dup = (dy < 0.015 and dx < 0.035)
+                        if is_dup and self._has_bubble_pinch_between(gray_arr, p["x"], p["y"], existing["x"], existing["y"]):
+                            is_dup = False
                         if is_dup:
                             # Keep rightmost point (Japanese vertical text starts right), unless score is far weaker
                             if p["x"] > existing["x"] and p["score"] >= 0.60 * existing["score"]:
@@ -554,25 +751,37 @@ class MangaPointNetEngine:
                 bw_n = b["x2"] - b["x1"]
                 bh_n = b["y2"] - b["y1"]
                 area_n = bw_n * bh_n
-                if not (area_n >= 0.0006 or max(bw_n, bh_n) >= 0.08):
-                    continue
                 _, seg_fill = self._seg_stats(seg_map, b["x1"], b["y1"], b["x2"], b["y2"])
                 ocr_txt = ""
-                if self.use_ocr:
-                    has_txt, ocr_txt = box_ocr(i)
-                    real_n = len(_REAL_CHAR_RE.findall(ocr_txt or ""))
-                    if b["score"] >= 0.35:
-                        if not has_txt and not (b["score"] >= 0.75 and seg_fill >= 0.12):
+                if b["score"] < 0.40:
+                    # Low-score rescue is strictly for large artistic titles / big text blocks
+                    if not (area_n >= 0.008 or max(bw_n, bh_n) >= 0.14):
+                        continue
+                    if seg_fill < 0.12:
+                        continue
+                    if self.use_ocr:
+                        has_txt, ocr_txt = box_ocr(i)
+                        real_n = len(_REAL_CHAR_RE.findall(ocr_txt or ""))
+                        if not has_txt or real_n < 3:
                             continue
-                    else:
-                        if not has_txt or real_n < 2 or seg_fill < 0.08:
+                else:
+                    if not (area_n >= 0.0008 or max(bw_n, bh_n) >= 0.07):
+                        continue
+                    if seg_fill < 0.06:
+                        continue
+                    if self.use_ocr:
+                        has_txt, ocr_txt = box_ocr(i)
+                        if not has_txt and not (b["score"] >= 0.78 and seg_fill >= 0.15):
                             continue
-                elif b["score"] < 0.35 or seg_fill < 0.04:
+
+                pt_type = self._classify_inout_ring(gray_arr, b)
+                if self.use_ocr and (pt_type == 2 or b["score"] < 0.50) and is_japanese_sfx(ocr_txt):
+                    stats["dropped_sfx"] += 1
                     continue
+
                 ax, ay = self._anchor_from_seg(seg_map, b)
                 if any((ax - d["x"]) ** 2 + (ay - d["y"]) ** 2 <= 0.022 ** 2 for d in deduped):
                     continue
-                pt_type = self._classify_inout_ring(gray_arr, b)
                 deduped.append({
                     "x": ax,
                     "y": ay,

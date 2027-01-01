@@ -39,7 +39,7 @@
 
 ### 1. 准备模型权重
 
-1. **本项目自有权重**（从本仓库 **Releases `v0.3.0`** 下载，放到 `models/`）：
+1. **本项目自有权重**（从本仓库 **Releases `v0.3.1`** 下载，放到 `models/`）：
    - `models/manga_point_net.onnx`
    - `models/manga_point_net_meta.json`
 2. **第三方可选权重**（本仓库不镜像，请直接从官方源下载；详见 [`models/README.md`](./models/README.md)）：
@@ -184,6 +184,7 @@ python train.py --epochs 25 --sigma 1.8 --lr 3e-4 --out-weight 1.5
 
 ## 版本记录
 
+- **v0.3.1**：修复切换 Hayai-OCR 后在部分特殊场景下的误标问题（收严无文字框区域的掩码与单字幻觉噪点过滤、新增框外日文纯拟声词过滤并保留实意手写/叹气、收紧低分兜底补标），同时加入连体双气泡隔线保护避免误合并。
 - **v0.3.0**：OCR 切换到纯 ONNX 的 `hayai-ocr-v2.7-supernova-cjk`（INT8），移除 PyTorch / Transformers 依赖，离线可跑、Docker 内存限制降至 2GB，输出新增 `ocr_text` 字段；补全第三方开源组件致谢与协议说明。
 - **v0.2.0**：扩充数据重训主模型，新增文本掩码 + OCR 校验，准确率大幅提升，基本告别背景误标。
 - **v0.1.0**：初版开源预览（纯关键点模型 + XY-Cut 排序 + FastAPI/Docker）。

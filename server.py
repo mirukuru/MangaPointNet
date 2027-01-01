@@ -57,7 +57,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="MangaPointNet Auto-Label Service",
-    version="0.3.0",
+    version="0.3.1",
     lifespan=lifespan,
 )
 
