@@ -1,11 +1,11 @@
 """Self-contained hybrid ONNX inference engine for MangaPointNet.
 
 Combines three stages (CTD + Hayai-OCR enabled automatically when available):
-1) MangaPointNet v3 heatmap + subpixel offset (exact top-right first-char anchor)
+1) MangaPointNet heatmap + subpixel offset (exact top-right first-char anchor)
 2) comictextdetector.pt.onnx text segmentation mask + text block detector
    - Eliminates non-text false positives (white sleeves, paper blobs, backgrounds)
    - Catches rare large titles / artistic text missed by keypoint model
-3) hayai-ocr-v2.7-supernova-cjk INT8 ONNX (text/SFX verification, zero PyTorch) + same-bubble dedup
+3) hayai-ocr-v2.7-supernova-cjk INT8 ONNX (text/SFX verification, zero PyTorch) + panel-aware reading order
 """
 import io
 import json
@@ -177,6 +177,45 @@ def max_pool_3x3(hm: np.ndarray) -> np.ndarray:
     return out
 
 
+def dedup_nested_boxes_improved(
+    boxes_xyxy: np.ndarray,
+    scores: np.ndarray,
+    contain_thresh: float = 0.78,
+) -> List[int]:
+    """Nested box deduplication:
+    removes redundant outer boxes enclosing >=2 child boxes or near-duplicate single wraps.
+    """
+    n = len(boxes_xyxy)
+    if n <= 1:
+        return list(range(n))
+    areas = (boxes_xyxy[:, 2] - boxes_xyxy[:, 0]) * (boxes_xyxy[:, 3] - boxes_xyxy[:, 1])
+    keep = [True] * n
+    for i in range(n):
+        if not keep[i]:
+            continue
+        children = []
+        for j in range(n):
+            if i == j or not keep[j]:
+                continue
+            ix1 = max(boxes_xyxy[i, 0], boxes_xyxy[j, 0])
+            iy1 = max(boxes_xyxy[i, 1], boxes_xyxy[j, 1])
+            ix2 = min(boxes_xyxy[i, 2], boxes_xyxy[j, 2])
+            iy2 = min(boxes_xyxy[i, 3], boxes_xyxy[j, 3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if areas[j] > 0 and (inter / areas[j]) >= contain_thresh and areas[i] > areas[j] * 1.12:
+                children.append(j)
+        if len(children) >= 2:
+            keep[i] = False
+        elif len(children) == 1:
+            j = children[0]
+            if areas[i] <= areas[j] * 2.4:
+                if scores[j] >= scores[i] - 0.12:
+                    keep[i] = False
+                else:
+                    keep[j] = False
+    return [i for i, k in enumerate(keep) if k]
+
+
 def nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> List[int]:
     if len(boxes) == 0:
         return []
@@ -297,7 +336,7 @@ def _identify_ctd_outputs(sess: ort.InferenceSession) -> Tuple[str, str]:
 
 
 class MangaPointNetEngine:
-    """Thread-safe hybrid inference wrapper: PointNet v3 + CTD + Hayai-OCR."""
+    """Thread-safe hybrid inference wrapper: MangaPointNet + CTD + Hayai-OCR + Panel Reading Order."""
 
     def __init__(
         self,
@@ -365,6 +404,14 @@ class MangaPointNetEngine:
                 )
                 self.ocr_backend = self.ocr.backend_name
                 self.use_ocr = True
+
+        # Panel-aware + optional learned pairwise reading order sorter (pure NumPy, zero PyTorch)
+        from .reading_order import MangaReadingOrderSorter
+        ro_path = self.model_path.parent / "reading_order_mlp.json"
+        if not ro_path.exists():
+            ro_path = Path(__file__).resolve().parent.parent / "models" / "reading_order_mlp.json"
+        self.order_sorter = MangaReadingOrderSorter(ro_path if ro_path.exists() else None)
+        self.order_backend = self.order_sorter.backend_name
 
     def resolve_params(
         self,
@@ -435,7 +482,13 @@ class MangaPointNetEngine:
                 bw = sel[:, 2] * scale_factor
                 bh = sel[:, 3] * scale_factor
                 boxes_1024 = np.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], axis=1)
-                for idx in nms_xyxy(boxes_1024, sel_scores, iou_thresh=0.45):
+                kept_nms = nms_xyxy(boxes_1024, sel_scores, iou_thresh=0.45)
+                if len(kept_nms) > 1:
+                    sub_b = boxes_1024[kept_nms]
+                    sub_s = sel_scores[kept_nms]
+                    kept_nested = dedup_nested_boxes_improved(sub_b, sub_s, contain_thresh=0.78)
+                    kept_nms = [kept_nms[k] for k in kept_nested]
+                for idx in kept_nms:
                     x1 = float(np.clip(boxes_1024[idx, 0] / new_w, 0.0, 0.999))
                     y1 = float(np.clip(boxes_1024[idx, 1] / new_h, 0.0, 0.999))
                     x2 = float(np.clip(boxes_1024[idx, 2] / new_w, x1 + 0.002, 1.0))
@@ -536,8 +589,9 @@ class MangaPointNetEngine:
         y1: float,
         x2: float,
         y2: float,
+        seg_map: Optional[np.ndarray] = None,
     ) -> bool:
-        """Detect dark border / V-pinch separating two joined speech bubbles."""
+        """Detect dark non-text bubble border / V-pinch separating two joined speech bubbles."""
         dx = abs(x2 - x1)
         if dx < 0.036:
             return False
@@ -550,7 +604,9 @@ class MangaPointNetEngine:
         iy2 = min(h, int(np.ceil((yt + 0.022) * h)))
         if ix2 - ix1 < 3 or iy2 - iy1 < 3:
             return False
-        col_mean = gray_arr[iy1:iy2, ix1:ix2].mean(axis=0)
+        patch = gray_arr[iy1:iy2, ix1:ix2]
+        # 1) Top-band dark mean (V-pinch or dark exterior dipping between bubble tops)
+        col_mean = patch.mean(axis=0)
         run = 0
         for v in col_mean:
             if v < 150.0:
@@ -559,6 +615,26 @@ class MangaPointNetEngine:
                     return True
             else:
                 run = 0
+        # 2) Non-text dark barrier line: (gray < 110) & ~seg_mask
+        if seg_map is not None:
+            by1 = max(0, int(np.floor(yt * h)))
+            by2 = min(h, int(np.ceil((yt + 0.070) * h)))
+            if by2 - by1 >= 6:
+                g_mid = gray_arr[by1:by2, ix1:ix2]
+                sh, sw = seg_map.shape
+                sy1 = int(np.clip(np.floor(by1 * sh / h), 0, sh - 1))
+                sy2 = int(np.clip(np.ceil(by2 * sh / h), sy1 + 1, sh))
+                sx1 = int(np.clip(np.floor(ix1 * sw / w), 0, sw - 1))
+                sx2 = int(np.clip(np.ceil(ix2 * sw / w), sx1 + 1, sw))
+                s_mid = seg_map[sy1:sy2, sx1:sx2]
+                s_res = np.asarray(
+                    Image.fromarray((np.clip(s_mid, 0, 1) * 255).astype(np.uint8)).resize(
+                        (g_mid.shape[1], g_mid.shape[0]), Image.BILINEAR
+                    )
+                ) > 64
+                border_mask = (g_mid < 110) & (~s_res)
+                if float(border_mask.mean(axis=0).max()) > 0.55:
+                    return True
         return False
 
     def predict_image(
@@ -705,34 +781,31 @@ class MangaPointNetEngine:
                         continue
                 verified.append(p)
 
-            # Stage D: Same-bubble horizontal dedup (preserve joined double bubbles)
+            # Stage D: Same-bubble horizontal dedup (position_type-agnostic; preserve joined double bubbles)
             verified.sort(key=lambda d: d["score"], reverse=True)
             deduped: List[dict] = []
             for p in verified:
                 merged = False
-                if p["position_type"] == 1:
-                    for k_idx, existing in enumerate(deduped):
-                        if existing["position_type"] != 1:
-                            continue
-                        same_box = (p["ctd_idx"] >= 0 and p["ctd_idx"] == existing["ctd_idx"])
-                        dy = abs(p["y"] - existing["y"])
-                        dx = abs(p["x"] - existing["x"])
-                        if same_box:
-                            both_strong = min(p["score"], existing["score"]) >= 0.36
-                            max_dx = 0.045 if both_strong else 0.058
-                            max_dy = 0.020 if both_strong else 0.022
-                            is_dup = (dy < max_dy and dx < max_dx)
-                        else:
-                            is_dup = (dy < 0.015 and dx < 0.035)
-                        if is_dup and self._has_bubble_pinch_between(gray_arr, p["x"], p["y"], existing["x"], existing["y"]):
-                            is_dup = False
-                        if is_dup:
-                            # Keep rightmost point (Japanese vertical text starts right), unless score is far weaker
-                            if p["x"] > existing["x"] and p["score"] >= 0.60 * existing["score"]:
-                                deduped[k_idx] = p
-                            stats["merged_line"] += 1
-                            merged = True
-                            break
+                for k_idx, existing in enumerate(deduped):
+                    same_box = (p["ctd_idx"] >= 0 and p["ctd_idx"] == existing["ctd_idx"])
+                    dy = abs(p["y"] - existing["y"])
+                    dx = abs(p["x"] - existing["x"])
+                    if same_box:
+                        both_strong = min(p["score"], existing["score"]) >= 0.36
+                        max_dx = 0.055 if both_strong else 0.095
+                        max_dy = 0.025 if both_strong else 0.032
+                        is_dup = (dy < max_dy and dx < max_dx)
+                    else:
+                        is_dup = (dy < 0.015 and dx < 0.035)
+                    if is_dup and self._has_bubble_pinch_between(gray_arr, p["x"], p["y"], existing["x"], existing["y"], seg_map=seg_map):
+                        is_dup = False
+                    if is_dup:
+                        # Keep rightmost point (Japanese vertical text starts right), unless score is far weaker
+                        if p["x"] > existing["x"] and p["score"] >= 0.55 * existing["score"]:
+                            deduped[k_idx] = p
+                        stats["merged_line"] += 1
+                        merged = True
+                        break
                 if not merged:
                     deduped.append(p)
 
@@ -796,16 +869,34 @@ class MangaPointNetEngine:
             pts = deduped
 
         items = []
+        gray_for_order = gray_arr if self.ctd_session is not None else np.asarray(rgb.convert("L"), dtype=np.uint8)
+        boxes_for_order = ctd_boxes if self.ctd_session is not None else []
         for p in pts:
             x_norm = round(float(p["x"]), 6)
             y_norm = round(float(p["y"]), 6)
             px = x_norm * orig_w
             py = y_norm * orig_h
+            bi = int(p.get("ctd_idx", -1))
+            if 0 <= bi < len(boxes_for_order):
+                bb = boxes_for_order[bi]
+                x1_px, y1_px = float(bb["x1"] * orig_w), float(bb["y1"] * orig_h)
+                x2_px, y2_px = float(bb["x2"] * orig_w), float(bb["y2"] * orig_h)
+                bx1, by1, bx2, by2 = bb["x1"], bb["y1"], bb["x2"], bb["y2"]
+            else:
+                x1_px = max(0.0, px - orig_w * 0.025)
+                y1_px = max(0.0, py - orig_h * 0.015)
+                x2_px = min(float(orig_w), px + orig_w * 0.025)
+                y2_px = min(float(orig_h), py + orig_h * 0.055)
+                bx1, by1, bx2, by2 = x1_px / orig_w, y1_px / orig_h, x2_px / orig_w, y2_px / orig_h
             items.append({
-                "x1": max(0.0, px - 20.0),
-                "y1": max(0.0, py - 20.0),
-                "x2": min(float(orig_w), px + 20.0),
-                "y2": min(float(orig_h), py + 20.0),
+                "x1": x1_px,
+                "y1": y1_px,
+                "x2": x2_px,
+                "y2": y2_px,
+                "bx1": float(bx1),
+                "by1": float(by1),
+                "bx2": float(bx2),
+                "by2": float(by2),
                 "x": x_norm,
                 "y": y_norm,
                 "position_type": int(p["position_type"]),
@@ -814,7 +905,7 @@ class MangaPointNetEngine:
                 "ocr_text": p.get("ocr_text", ""),
             })
 
-        ordered = sort_manga_reading_order_xycut(items) if items else []
+        ordered = self.order_sorter.sort(gray_for_order, items) if items else []
         markers = [
             {
                 "order": idx,
@@ -844,6 +935,7 @@ class MangaPointNetEngine:
             "hybrid": self.ctd_session is not None,
             "ocr": self.use_ocr,
             "ocr_backend": self.ocr_backend,
+            "order_backend": self.order_backend,
             "stats": stats,
             "elapsed_ms": elapsed_ms,
             "markers": markers,

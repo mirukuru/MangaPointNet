@@ -4,10 +4,12 @@
 
 ## 1. 本项目自有权重（必需）
 
-请前往本仓库 **Releases** 页面下载 `v0.3.1` 里的两个文件放到当前 `models/` 目录：
+请前往本仓库 **Releases** 页面下载 `v0.4.0` 里的两个文件放到当前 `models/` 目录：
 
-- `models/manga_point_net.onnx`（关键点主模型）
+- `models/manga_point_net.onnx`（v4 关键点主模型）
 - `models/manga_point_net_meta.json`（推荐阈值与抑制参数）
+
+> 轻量阅读顺序排序权重 `models/reading_order_mlp.json`（约 51 KB）已直接随仓库附带，无需单独下载。
 
 ## 2. Hayai-OCR INT8 ONNX 权重（可选，强烈推荐）
 

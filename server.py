@@ -57,7 +57,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="MangaPointNet Auto-Label Service",
-    version="0.3.1",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -116,6 +116,7 @@ def health():
         "hybrid": engine.ctd_session is not None,
         "ocr": engine.use_ocr,
         "ocr_backend": engine.ocr_backend,
+        "order_backend": engine.order_backend,
         "default_mode": DEFAULT_MODE,
         "providers": engine.providers,
         "meta": engine.meta,

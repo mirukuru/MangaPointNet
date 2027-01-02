@@ -17,7 +17,7 @@
 - **直接出落点坐标**：输出归一化坐标 `(x, y)`，贴在每段文字右上角第一个字正上方；
 - **纯 ONNX 三锁核验（v0.3.0 升级）**：`MangaPointNet` + `comictextdetector` 文本掩码 + `Hayai-OCR v2.7` INT8 实字校验，零 PyTorch、启动无需联网拉权重，返回 JSON 还顺带输出 `ocr_text`；
 - **框内 / 框外二分类**：`position_type = 1`（框内气泡/旁白框），`position_type = 2`（框外文字）；
-- **自带阅读顺序**：内置递归 XY-Cut 排序（先分栏从上到下，再从右到左）；
+- **自带分格感知阅读顺序（v0.4.0 升级）**：自动识别白底/黑底分格与跨格沟槽，内置轻量 MLP 排序（`models/reading_order_mlp.json`，纯 NumPy，已随仓库附带），大幅减少复杂排版的左右乱跳；
 - **轻量好部署**：100% 运行在 ONNX Runtime（CPU），配独立 CLI、FastAPI HTTP 服务和 Docker（2GB 内存限制就能稳跑）。
 
 ## 模型结构（三阶段纯 ONNX 流水线）
@@ -31,7 +31,7 @@
   ├── ② comictextdetector.pt.onnx (可选 · 文本分割掩码 + 文字块检测)
   │      └─► 过滤空白/衣袖/背景误检 + 补全部分大标题/艺术字候选
   │
-  └── ③ Hayai-OCR v2.7 INT8 ONNX (可选 · 实字校验) + 同气泡去重 + XY-Cut 排序
+  └── ③ Hayai-OCR v2.7 INT8 ONNX (可选 · 实字/拟声词校验) + 分格感知 MLP 阅读顺序排序
          └─► 有真字才落点，输出 [{ order, x, y, position_type, score, ocr_text }, ...]
 ```
 
@@ -77,9 +77,10 @@
 
 ### 1. 准备模型权重
 
-1. **本项目自有权重**（从本仓库 **Releases `v0.3.1`** 下载，放到 `models/`）：
-   - `models/manga_point_net.onnx`
+1. **本项目自有权重**（从本仓库 **Releases `v0.4.0`** 下载，放到 `models/`）：
+   - `models/manga_point_net.onnx`（v4 主模型）
    - `models/manga_point_net_meta.json`
+   - （阅读顺序轻量权重 `models/reading_order_mlp.json` 仅约 51 KB，已直接随仓库附带，无需额外下载。）
 2. **第三方可选权重**（本仓库不镜像，请直接从官方源下载；详见 [`models/README.md`](./models/README.md)）：
    - **Hayai-OCR INT8 ONNX**：前往 [`perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-cjk-onnx) 下载 6 个文件放到 `models/hayai_ocr/`：
      ```bash
@@ -123,7 +124,7 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 
 ### 健康检查 `GET /health`
 
-会返回当前加载的模型名、是否启用 `hybrid` / `ocr`、以及 `ocr_backend`（如 `hayai-ocr-v2.7-supernova-cjk-int8`）。
+会返回当前加载的模型名、是否启用 `hybrid` / `ocr`、`ocr_backend`（如 `hayai-ocr-v2.7-supernova-cjk-int8`），以及 `order_backend`（如 `panel_mlp_json`）。
 
 ### 单页预测 `POST /predict`
 
@@ -156,6 +157,7 @@ curl -X POST "http://127.0.0.1:8000/predict?mode=high-recall" \
   "hybrid": true,
   "ocr": true,
   "ocr_backend": "hayai-ocr-v2.7-supernova-cjk-int8",
+  "order_backend": "panel_mlp_json",
   "elapsed_ms": 480.2,
   "image": "0001.png",
   "markers": [
@@ -222,6 +224,7 @@ python train.py --epochs 25 --sigma 1.8 --lr 3e-4 --out-weight 1.5
 
 ## 版本记录
 
+- **v0.4.0**：主落点模型扩充数据重训升级至 **v4**；新增分格感知 + 轻量 MLP 阅读顺序排序引擎（纯 NumPy，`models/reading_order_mlp.json` 已随仓库附带）；新增嵌套套娃框去重与结合文本掩码的非文字暗线隔断保护，进一步避免连体双气泡误合并。
 - **v0.3.1**：修复切换 Hayai-OCR 后在部分特殊场景下的误标问题（收严无文字框区域的掩码与单字幻觉噪点过滤、新增框外日文纯拟声词过滤并保留实意手写/叹气、收紧低分兜底补标），同时加入连体双气泡隔线保护避免误合并。
 - **v0.3.0**：OCR 切换到纯 ONNX 的 `hayai-ocr-v2.7-supernova-cjk`（INT8），移除 PyTorch / Transformers 依赖，离线可跑、Docker 内存限制降至 2GB，输出新增 `ocr_text` 字段；补全第三方开源组件致谢与协议说明。
 - **v0.2.0**：扩充数据重训主模型，新增文本掩码 + OCR 校验，准确率大幅提升，基本告别背景误标。
